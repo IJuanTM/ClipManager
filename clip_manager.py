@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     def script_path() -> str: ...
 
 
-SCRIPT_VERSION = "1.2.0"
+SCRIPT_VERSION = "1.3.0"
 TOAST_ERROR_FILE = "toast_errors.log"
 
 
@@ -883,6 +883,10 @@ class VARIABLES:
     display_fallback_games: dict = {}
     buffer_frames = -1
     buffer_wedged_polls = 0
+    # (time, skipped, total) at the start of the current encoder lag window.
+    encoder_lag_sample: tuple[float, int, int] | None = None
+    encoder_lag_warned = False
+    save_pending = False
     obs_restart_at = 0.0
     # Messages already surfaced this session, to avoid re-nagging.
     sanity_warned: set = set()
@@ -1046,6 +1050,15 @@ kernel32_win.GetProcessTimes.argtypes = [wintypes.HANDLE] + [
 ] * 4
 kernel32_win.GetProcessTimes.restype = wintypes.BOOL
 kernel32_win.GetCommandLineW.restype = wintypes.LPWSTR
+
+# obspython doesn't wrap the skipped-frame counters, so they are read from OBS's own library.
+libobs = ctypes.CDLL("obs.dll")
+libobs.obs_get_video.argtypes = []
+libobs.obs_get_video.restype = ctypes.c_void_p
+libobs.video_output_get_skipped_frames.argtypes = [ctypes.c_void_p]
+libobs.video_output_get_skipped_frames.restype = ctypes.c_uint32
+libobs.video_output_get_total_frames.argtypes = [ctypes.c_void_p]
+libobs.video_output_get_total_frames.restype = ctypes.c_uint32
 
 
 def get_active_window_pid() -> int:
@@ -2169,6 +2182,65 @@ def check_buffer_health():
     recover_wedged_buffer()
 
 
+ENCODER_LAG_WINDOW_S = 30
+ENCODER_LAG_RATIO = 0.2
+
+
+def check_encoder_lag():
+    if VARIABLES.encoder_lag_warned:
+        return
+    video = libobs.obs_get_video()
+    if not video or not obs.obs_frontend_replay_buffer_active():
+        VARIABLES.encoder_lag_sample = None
+        return
+    now = time.time()
+    skipped = libobs.video_output_get_skipped_frames(video)
+    total = libobs.video_output_get_total_frames(video)
+    # OBS zeroes both counters whenever its video output restarts.
+    if not VARIABLES.encoder_lag_sample or total < VARIABLES.encoder_lag_sample[2]:
+        VARIABLES.encoder_lag_sample = (now, skipped, total)
+        return
+    since, old_skipped, old_total = VARIABLES.encoder_lag_sample
+    if now - since < ENCODER_LAG_WINDOW_S:
+        return
+    VARIABLES.encoder_lag_sample = (now, skipped, total)
+    new_skipped, new_total = skipped - old_skipped, total - old_total
+    if new_skipped <= new_total * ENCODER_LAG_RATIO:
+        return
+    VARIABLES.encoder_lag_warned = True
+    _print(
+        f"[buffer] encoder can't keep up: skipped {new_skipped} of {new_total} frames in {now - since:.0f}s; "
+        "clips will be choppy and save late (use a hardware encoder in Settings > Output)"
+    )
+    notify("warning", "warning",
+           "Encoder can't keep up - clips will be delayed", hold=8.0)
+
+
+SAVE_LATE_S = 10
+
+
+def clear_pending_save():
+    obs.timer_remove(save_late_callback)
+    VARIABLES.save_pending = False
+
+
+def save_late_callback():
+    clear_pending_save()
+    _print(
+        f"[clip] OBS hasn't finished the save requested {SAVE_LATE_S}s ago; its encoder or the disk is behind")
+    # Every new save request moves OBS's save point forward, delaying the clip further.
+    notify("warning", "warning",
+           "Clip still saving - don't press again", hold=8.0)
+
+
+def on_buffer_saving_callback(event):
+    # A repeat press keeps the first press's timer, or mashing the key would hold the warning off.
+    if event != obs.OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVING or VARIABLES.save_pending:
+        return
+    VARIABLES.save_pending = True
+    obs.timer_add(save_late_callback, SAVE_LATE_S * 1000)
+
+
 OBS_RESTART_GIVEUP_S = 90
 
 
@@ -2247,6 +2319,7 @@ def game_poll_callback():
         maybe_stop_after_grace()
         reconcile_buffer()
         check_buffer_health()
+        check_encoder_lag()
     except Exception:
         _print("[poll] unhandled error in the capture poll:\n" +
                traceback.format_exc())
@@ -2639,6 +2712,7 @@ def append_clip_exe_history():
 def on_buffer_save_callback(event):
     if event != obs.OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED:
         return
+    clear_pending_save()
     # game_empty_since keeps clips saving through the exit-grace window, where capture_target() is already "off" but the user still wants the last play.
     if capture_target() == "off" and not VARIABLES.game_empty_since:
         _print("Replay saved while clipping is disabled; leaving the clip untouched.")
@@ -2676,6 +2750,9 @@ def on_buffer_started_callback(event):
         VARIABLES.restart_start_pending,
         False,
     )
+    VARIABLES.encoder_lag_sample = None
+    if not from_restart:
+        VARIABLES.encoder_lag_warned = False
     # Not warn_once: a missing device means every clip from this buffer is silent or blank, so repeat it each time capture starts.
     if not from_restart and (msg := missing_device_message()):
         notify("warning", "warning", msg, hold=8.0)
@@ -2684,6 +2761,7 @@ def on_buffer_started_callback(event):
 def on_buffer_stopped_callback(event):
     if event != obs.OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED:
         return
+    clear_pending_save()
     obs.timer_remove(append_clip_exe_history)
     obs.timer_remove(restart_replay_buffering_callback)
     if VARIABLES.clip_exe_history is not None:
@@ -3186,6 +3264,7 @@ def script_load(settings):
     with suppress(Exception):
         (get_script_dir() / "toast_state.json").unlink(missing_ok=True)
 
+    obs.obs_frontend_add_event_callback(on_buffer_saving_callback)
     obs.obs_frontend_add_event_callback(on_buffer_save_callback)
     obs.obs_frontend_add_event_callback(on_buffer_started_callback)
     obs.obs_frontend_add_event_callback(on_buffer_stopped_callback)
@@ -3208,8 +3287,10 @@ def script_unload():
     obs.timer_remove(restart_replay_buffering_callback)
     obs.timer_remove(game_poll_callback)
     obs.timer_remove(disk_check_tick)
+    clear_pending_save()
     disconnect_mic_signal()
     # Without these, a reload leaves the old callbacks/hotkeys registered alongside the new ones - every replay save / scene change / bound key would then fire twice.
+    obs.obs_frontend_remove_event_callback(on_buffer_saving_callback)
     obs.obs_frontend_remove_event_callback(on_buffer_save_callback)
     obs.obs_frontend_remove_event_callback(on_buffer_started_callback)
     obs.obs_frontend_remove_event_callback(on_buffer_stopped_callback)

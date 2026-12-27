@@ -108,6 +108,8 @@ Toasts appear top-right by default and stack downward. One capture change can sh
 | Microphone on / off                         | Mic source unmuted or muted                                                      |
 | Listening on / off                          | Mic monitoring toggled                                                           |
 | Warning / Info                              | A misconfiguration, a source whose device is gone, or the folder-size limit      |
+| Encoder can't keep up                       | OBS skipped over 20% of frames in 30 s (once per buffer start)                   |
+| Clip still saving                           | A save hasn't finished 10 s after it was requested                               |
 
 **Status popups** (_Extra status popups_, on by default) add short "still working" toasts: _Game detected_ before the hook, _Connecting_ during a retry, _Game closed_ when the last program exits. They're popup-only, and also need _Popup on capture toggles_ switched on.
 
